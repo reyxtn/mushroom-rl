@@ -42,6 +42,10 @@ class Go2Base(MuJoCoWarp):
 
     """
 
+    # The solver of this model runs at most 8 iterations, so the graphs are recorded without its early exit,
+    # which is how this recording has been run on a GPU.
+    capture_early_exit = False
+
     def __init__(
         self,
         num_envs,
@@ -582,56 +586,49 @@ class Go2Base(MuJoCoWarp):
     # Reset and domain randomisation
     # ------------------------------------------------------------------
 
-    def setup(self, env_indices, obs):
+    def setup(self, env_mask, obs):
         """
-        Reset the given worlds to the nominal pose. With the randomisation on,
+        Reset the selected worlds to the nominal pose. With the randomisation on,
         the episode's parameters are redrawn, the yaw is random, and the
         joints and base velocity get the reset noise of the params (zero in
         Isaac's setting).
 
         """
-        super().setup(env_indices, obs)
+        super().setup(env_mask, obs)
 
         qpos = wp.to_torch(self._data_wp.qpos)
         qvel = wp.to_torch(self._data_wp.qvel)
-        idx = (
-            env_indices.to(qpos.device).long()
-            if isinstance(env_indices, torch.Tensor)
-            else torch.as_tensor(env_indices, device=qpos.device, dtype=torch.long)
-        )
-        n = len(idx)
-        if n == 0:
-            self._mj_warp.forward(self._model_wp, self._data_wp)
-            return
         dev = qpos.device
+        n = self._num_envs
+        reset = env_mask.unsqueeze(1)
 
-        qpos[idx] = self._default_qpos
-        qvel[idx] = 0.0
+        qpos.copy_(torch.where(reset, self._default_qpos, qpos))
+        qvel.masked_fill_(reset, 0.0)
 
         if self._domain_randomization:
             p = self._randomizer.params
-            self._randomizer.resample_reset(idx)
+            self._randomizer.resample_reset(env_mask)
 
             yaw = uniform((-p["reset_yaw_range"], p["reset_yaw_range"]), (n,), dev)
             quat = torch.zeros(n, 4, device=dev)
             quat[:, 0] = torch.cos(0.5 * yaw)
             quat[:, 3] = torch.sin(0.5 * yaw)
-            qpos[idx, 3:7] = quat
+            qpos[:, 3:7] = torch.where(reset, quat, qpos[:, 3:7])
 
             jn = p["reset_joint_noise"]
-            qpos[idx.unsqueeze(1), self._qpos_idx.unsqueeze(0)] = (
-                self._default_joint_pos + uniform((-jn, jn), (n, self._n_joints), dev)
-            )
+            joint_pos = self._default_joint_pos + uniform((-jn, jn), (n, self._n_joints), dev)
+            qpos[:, self._qpos_idx] = torch.where(reset, joint_pos, qpos[:, self._qpos_idx])
             bv = p["reset_base_velocity"]
-            qvel[idx, 0:2] = uniform((-bv, bv), (n, 2), dev)
+            qvel[:, 0:2] = torch.where(reset, uniform((-bv, bv), (n, 2), dev), qvel[:, 0:2])
 
         # Flush the latency buffer of the reset worlds with their nominal
         # target, so a delayed read cannot return the previous episode.
         r = self._randomizer
-        self._action_history[:, idx] = (r.joint_nominal_pos + r.position_offset)[idx]
+        nominal = r.joint_nominal_pos + r.position_offset
+        self._action_history.copy_(torch.where(reset, nominal, self._action_history))
 
-        self._actions[idx] = 0.0
-        self._episode_length[idx] = 0
+        self._actions.masked_fill_(reset, 0.0)
+        self._episode_length.masked_fill_(env_mask, 0)
 
         self._mj_warp.forward(self._model_wp, self._data_wp)
 

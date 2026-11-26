@@ -62,9 +62,9 @@ class G1Base(MuJoCoWarp):
 
     """
 
-    # The step keeps a Python counter and reassigns tensors it reads at the next step: it cannot be recorded
-    # with torch, so use_graph_capture records the physics alone, with Warp, as before.
-    capture_step = False
+    # The solver of this model runs at most 10 iterations, so the graphs are recorded without its early exit,
+    # like the Go2's.
+    capture_early_exit = False
 
     def __init__(
         self,
@@ -265,6 +265,10 @@ class G1Base(MuJoCoWarp):
         self._episode_length = torch.zeros(self._num_envs, dtype=torch.long, device=dev)
         self._all_envs = torch.arange(self._num_envs, device=dev)
 
+        # Built here: building them in the step would copy them from the host.
+        self._gravity_dir = torch.tensor([0.0, 0.0, -1.0], device=dev)
+        self._forward_dir = torch.tensor([1.0, 0.0, 0.0], device=dev)
+
         # Contiguous slices of the observation, for use by subclasses.
         first_pos = self.obs_helper.obs_idx_map[f"{self._controlled_joints[0]}_pos"][0]
         last_pos = self.obs_helper.obs_idx_map[f"{self._controlled_joints[-1]}_pos"][-1]
@@ -329,10 +333,10 @@ class G1Base(MuJoCoWarp):
             params=self._randomization_params,
         )
 
-        # Action history for the latency, one slot per intermediate step.
+        # Action history for the latency, one slot per intermediate step:
+        # slot 0 holds the newest target, slot d the one d steps old.
         L = self._max_delay_steps_limit + 1
         self._action_history = self._default_ctrl.expand(L, self._num_envs, m.nu).clone()
-        self._history_head = 0
 
         if self._domain_randomization:
             self._randomizer.resample_startup(self._all_envs)
@@ -468,14 +472,12 @@ class G1Base(MuJoCoWarp):
         see, the one computed ``delay`` intermediate steps ago.
 
         """
-        L = self._action_history.shape[0]
-        self._history_head = (self._history_head + 1) % L
-        self._action_history[self._history_head] = action
+        self._action_history.copy_(torch.roll(self._action_history, 1, dims=0))
+        self._action_history[0] = action
         if not self._domain_randomization:
             return action
         delay = self._randomizer.sample_latency()
-        slot = (self._history_head - delay) % L
-        return self._action_history[slot, self._all_envs]
+        return self._action_history[delay, self._all_envs]
 
     def _set_ctrl(self, ctrl_action, env_mask):
         """
@@ -510,7 +512,7 @@ class G1Base(MuJoCoWarp):
 
     def _gravity_in(self, quat):
         """Gravity direction expressed in the frame of the given orientation. (num_envs, 3)"""
-        g = torch.tensor([0.0, 0.0, -1.0], device=self._device).expand(quat.shape[0], 3)
+        g = self._gravity_dir.expand(quat.shape[0], 3)
         return self._quat_rotate_inverse(quat, g)
 
     def _projected_gravity(self):
@@ -532,7 +534,7 @@ class G1Base(MuJoCoWarp):
     def _heading(self):
         """Yaw angle of the pelvis forward axis, in radians. (num_envs,)"""
         quat = self._read_data("base_rot")
-        fwd = torch.tensor([1.0, 0.0, 0.0], device=self._device).expand(quat.shape[0], 3)
+        fwd = self._forward_dir.expand(quat.shape[0], 3)
         fwd = self._quat_rotate(quat, fwd)
         return torch.atan2(fwd[:, 1], fwd[:, 0])
 
@@ -619,76 +621,72 @@ class G1Base(MuJoCoWarp):
     # Reset and domain randomisation
     # ------------------------------------------------------------------
 
-    def setup(self, env_indices, obs):
+    def setup(self, env_mask, obs):
         """
-        Reset the given worlds to the standing keyframe. With the
+        Reset the selected worlds to the standing keyframe. With the
         randomisation on, the episode's parameters are redrawn, the yaw is
         random, and the controlled joints and the pelvis velocity get the
         reset noise of the params.
 
         """
-        super().setup(env_indices, obs)
+        super().setup(env_mask, obs)
 
         qpos = wp.to_torch(self._data_wp.qpos)
         qvel = wp.to_torch(self._data_wp.qvel)
-        idx = (
-            env_indices.to(qpos.device).long()
-            if isinstance(env_indices, torch.Tensor)
-            else torch.as_tensor(env_indices, device=qpos.device, dtype=torch.long)
-        )
-        n = len(idx)
-        if n == 0:
-            self._mj_warp.forward(self._model_wp, self._data_wp)
-            return
         dev = qpos.device
+        n = self._num_envs
+        reset = env_mask.unsqueeze(1)
 
-        qpos[idx] = self._default_qpos
-        qvel[idx] = 0.0
+        qpos.copy_(torch.where(reset, self._default_qpos, qpos))
+        qvel.masked_fill_(reset, 0.0)
 
         if self._domain_randomization:
             p = self._randomizer.params
-            self._randomizer.resample_reset(idx)
+            self._randomizer.resample_reset(env_mask)
 
             yaw = uniform((-p["reset_yaw_range"], p["reset_yaw_range"]), (n,), dev)
             quat = torch.zeros(n, 4, device=dev)
             quat[:, 0] = torch.cos(0.5 * yaw)
             quat[:, 3] = torch.sin(0.5 * yaw)
-            qpos[idx, 3:7] = quat
+            qpos[:, 3:7] = torch.where(reset, quat, qpos[:, 3:7])
 
             jn = p["reset_joint_noise"]
-            qpos[idx.unsqueeze(1), self._qpos_idx.unsqueeze(0)] = (
-                self._default_joint_pos + uniform((-jn, jn), (n, self._n_joints), dev)
-            )
+            joint_pos = self._default_joint_pos + uniform((-jn, jn), (n, self._n_joints), dev)
+            qpos[:, self._qpos_idx] = torch.where(reset, joint_pos, qpos[:, self._qpos_idx])
             bv = p["reset_base_velocity"]
-            qvel[idx, 0:2] = uniform((-bv, bv), (n, 2), dev)
+            qvel[:, 0:2] = torch.where(reset, uniform((-bv, bv), (n, 2), dev), qvel[:, 0:2])
 
         # Flush the latency buffer of the reset worlds with their nominal
         # target, so a delayed read cannot return the previous episode.
         r = self._randomizer
-        self._action_history[:, idx] = (r.joint_nominal_pos + r.position_offset)[idx]
+        nominal = r.joint_nominal_pos + r.position_offset
+        self._action_history.copy_(torch.where(reset, nominal, self._action_history))
 
-        self._actions[idx] = 0.0
-        self._episode_length[idx] = 0
+        self._actions.masked_fill_(reset, 0.0)
+        self._episode_length.masked_fill_(env_mask, 0)
 
         self._mj_warp.forward(self._model_wp, self._data_wp)
 
     def _step_finalize(self):
         if self._domain_randomization:
-            push_idx, vel = self._randomizer.sample_disturbance(self._episode_length, self.dt)
-            self._push_robots(push_idx, vel)
+            push, vel = self._randomizer.sample_disturbance_mask(self._episode_length, self.dt)
+            self._push_robots(push, vel)
 
-    def _push_robots(self, env_indices, velocities):
+    def _push_robots(self, push, velocities):
         """
-        Add the push to the pelvis velocity of the given worlds: the planar
-        part the randomizer drew, and a vertical and an angular part up to
+        Add the push to the pelvis velocity of the worlds selected by
+        ``push``, (W,) bool: the planar part the randomizer drew,
+        ``velocities``, (W, 2), and a vertical and an angular part up to
         PUSH_EXTRA_VELOCITY.
 
         """
-        if len(env_indices) == 0:
-            return
+        push = push.unsqueeze(1)
         qvel = wp.to_torch(self._data_wp.qvel)
-        qvel[env_indices, 0:2] += velocities
-        qvel[env_indices, 2:6] += self._push_extra * uniform((-1.0, 1.0), (len(env_indices), 4), self._device)
+        qvel[:, 0:2] += velocities * push
+        qvel[:, 2:6] += self._push_extra * uniform((-1.0, 1.0), (self._num_envs, 4), self._device) * push
+
+    def _capture_key(self):
+        return (super()._capture_key(), self._domain_randomization, self._randomizer.capture_key())
 
     def get_states(self):
         qpos = wp.to_torch(self._data_wp.qpos)

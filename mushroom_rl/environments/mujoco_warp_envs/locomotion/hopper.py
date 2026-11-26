@@ -142,33 +142,25 @@ class HopperWarp(MuJoCoWarp):
 
         return healthy_r + forward_r - ctrl_cost
 
-    def setup(self, env_indices, obs):
-        super().setup(env_indices, obs)
+    def setup(self, env_mask, obs):
+        super().setup(env_mask, obs)
 
         qpos = wp.to_torch(self._data_wp.qpos)
         qvel = wp.to_torch(self._data_wp.qvel)
 
         device = qpos.device
-        idx = (
-            torch.as_tensor(env_indices, device=device, dtype=torch.long)
-            if not isinstance(env_indices, torch.Tensor)
-            else env_indices.to(device).long()
-        )
+        reset = env_mask.unsqueeze(1)
 
-        n = len(env_indices)
-        if n == 0:
-            self._mj_warp.forward(self._model_wp, self._data_wp)
-            return
-
+        # Noise is drawn for every world and added to the ones being reset.
         noise_pos = (
-            torch.rand(n, self._model.nq, device=device) * 2 - 1
+            torch.rand(self._num_envs, self._model.nq, device=device) * 2 - 1
         ) * self._reset_noise_scale
         noise_vel = (
-            torch.rand(n, self._model.nv, device=device) * 2 - 1
+            torch.rand(self._num_envs, self._model.nv, device=device) * 2 - 1
         ) * self._reset_noise_scale
 
-        qpos[idx] += noise_pos
-        qvel[idx] += noise_vel
+        qpos.copy_(torch.where(reset, qpos + noise_pos, qpos))
+        qvel.copy_(torch.where(reset, qvel + noise_vel, qvel))
 
         self._mj_warp.forward(self._model_wp, self._data_wp)
 

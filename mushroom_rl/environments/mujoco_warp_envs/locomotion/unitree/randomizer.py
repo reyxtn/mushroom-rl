@@ -280,23 +280,31 @@ class Randomizer:
         )
         self._unseen["p_gain"][idx] = self._noise_factor(n, "p_gain_factor")
         self._unseen["d_gain"][idx] = self._noise_factor(n, "d_gain_factor")
-        self._write_gains(idx)
+        self._write_gains(self._mask(idx))
 
-    def resample_reset(self, env_indices):
+    def resample_reset(self, env_mask):
         """
         Draws what varies from episode to episode: joint dynamics, torque
         limit, action scaling, encoder offset, motor strength, latency regime
-        and ground friction.
+        and ground friction. Everything is drawn for every world and written
+        to the selected ones, with no read back to the host, so the reset can
+        be recorded as a CUDA graph.
+
+        Args:
+            env_mask (torch.Tensor): the worlds being reset, (W,) bool, or
+                their indices.
 
         """
-        idx = self._idx(env_indices)
-        n = len(idx)
-        if n == 0:
-            return
+        mask = self._mask(env_mask)
+        m = mask.unsqueeze(1)
+        n = self._n_envs
         dev = self._device
         p = self._params
         v = self._views
         nu, nc = self._nu, self._nc
+
+        def write(tensor, value, where=m):
+            tensor.copy_(torch.where(where, value, tensor))
 
         # Joint dynamics: absolute range with probability (1 - stay), nominal
         # otherwise, then unseen noise.
@@ -309,60 +317,51 @@ class Randomizer:
             nominal = self._default[nominal_key]
             drawn = uniform(p[name], (n, nu), dev)
             seen = torch.where(stay.unsqueeze(1), nominal.expand(n, nu), drawn)
-            v[field][idx.unsqueeze(1), sel.unsqueeze(0)] = seen * self._noise_factor(
-                n, f"{name}_factor"
-            )
+            value = seen * self._noise_factor(n, f"{name}_factor")
+            v[field][:, sel] = torch.where(m, value, v[field][:, sel])
 
         hw = p["joint_friction_factor"]
-        v["dof_frictionloss"][idx.unsqueeze(1), self._dofs.unsqueeze(0)] = (
-            self._default["frictionloss"] * (1.0 + uniform((-hw, hw), (n, nu), dev))
-        )
+        value = self._default["frictionloss"] * (1.0 + uniform((-hw, hw), (n, nu), dev))
+        v["dof_frictionloss"][:, self._dofs] = torch.where(m, value, v["dof_frictionloss"][:, self._dofs])
 
         hw = p["torque_limit_factor"]
         limit = self._default["forcerange"][:, 1] * (
             1.0 + uniform((-hw, hw), (n, nu), dev)
         )
-        self._seen["torque_limit"][idx] = limit
-        v["actuator_forcerange"][idx.unsqueeze(1), self._act.unsqueeze(0), 0] = -limit
-        v["actuator_forcerange"][idx.unsqueeze(1), self._act.unsqueeze(0), 1] = limit
+        limit = torch.where(m, limit, self._seen["torque_limit"])
+        self._seen["torque_limit"].copy_(limit)
+        v["actuator_forcerange"][:, self._act, 0] = torch.where(m, -limit, v["actuator_forcerange"][:, self._act, 0])
+        v["actuator_forcerange"][:, self._act, 1] = torch.where(m, limit, v["actuator_forcerange"][:, self._act, 1])
 
         # Actuation seen by the control law.
-        self._seen["action_scaling_factor"][idx] = self._default[
-            "action_scale"
-        ] + uniform(p["add_scaling_factor"], (n, nc), dev)
-        self._seen["joint_nominal_position"][idx] = self._default[
-            "joint_nominal_pos"
-        ] + uniform(p["add_joint_nominal_position"], (n, nu), dev)
+        write(self._seen["action_scaling_factor"],
+              self._default["action_scale"] + uniform(p["add_scaling_factor"], (n, nc), dev))
+        write(self._seen["joint_nominal_position"],
+              self._default["joint_nominal_pos"] + uniform(p["add_joint_nominal_position"], (n, nu), dev))
         hw = p["position_offset"]
-        self._unseen["position_offset"][idx] = uniform((-hw, hw), (n, nu), dev)
-        self._unseen["motor_strength"][idx] = self._noise_factor(
-            n, "motor_strength_factor"
-        )
-        self._write_gains(idx)
+        write(self._unseen["position_offset"], uniform((-hw, hw), (n, nu), dev))
+        write(self._unseen["motor_strength"], self._noise_factor(n, "motor_strength_factor"))
+        self._write_gains(mask)
 
         # Latency regime.
-        self._mixed[idx] = bernoulli(p["mixed_chance"], n, dev)
-        self._n_delay_steps[idx] = torch.randint(
-            0, self.max_delay_steps + 1, (n,), device=dev
-        )
+        write(self._mixed, bernoulli(p["mixed_chance"], n, dev), mask)
+        write(self._n_delay_steps, torch.randint(0, self.max_delay_steps + 1, (n,), device=dev), mask)
 
         # Ground friction: one factor per world, on the foot geoms, whose
         # priority makes them win every foot-floor contact.
         hw = p["ground_friction_factor"]
         factor = 1.0 + uniform((-hw, hw), (n, 1), dev)
-        v["geom_friction"][idx.unsqueeze(1), self._feet.unsqueeze(0), 0] = (
-            self._default["foot_friction"] * factor
-        )
+        value = self._default["foot_friction"] * factor
+        v["geom_friction"][:, self._feet, 0] = torch.where(m, value, v["geom_friction"][:, self._feet, 0])
 
         if p["push_interval_range"] is not None:
-            self._time_to_push[idx] = uniform(p["push_interval_range"], (n,), dev)
+            write(self._time_to_push, uniform(p["push_interval_range"], (n,), dev), mask)
 
     def reset_to_nominal(self):
         """
         Puts every world back on the nominal model and control law.
         """
         v, d = self._views, self._default
-        W = self._n_envs
         v["body_mass"][:, self._trunk] = d["trunk_mass"]
         v["body_inertia"][:, self._trunk] = d["trunk_inertia"]
         v["body_ipos"][:, self._trunk] = d["trunk_com"]
@@ -388,7 +387,7 @@ class Randomizer:
         self._mixed[:] = False
         self._n_delay_steps[:] = 0
         self._randomize_push_phase()
-        self._write_gains(torch.arange(W, device=self._device))
+        self._write_gains()
 
     def sample_disturbance(self, episode_length, dt):
         """
@@ -479,25 +478,28 @@ class Randomizer:
         hw = self._params[name]
         return uniform((1.0 - hw, 1.0 + hw), (n, 1), self._device)
 
-    def _write_gains(self, idx):
+    def _mask(self, env_mask):
+        """The worlds as a mask over every world, from a mask or from indices."""
+        if isinstance(env_mask, torch.Tensor) and env_mask.dtype == torch.bool:
+            return env_mask
+        mask = torch.zeros(self._n_envs, dtype=torch.bool, device=self._device)
+        return mask.index_fill_(0, self._idx(env_mask), True)
+
+    def _write_gains(self, env_mask=None):
         """
         Position servo in MuJoCo: force = kp * ctrl - kp * q - kd * qd, that is
         gainprm[0] = kp, biasprm[1] = -kp, biasprm[2] = -kd. Motor strength
-        scales the whole force, so it multiplies all three.
+        scales the whole force, so it multiplies all three. Written to the
+        worlds of ``env_mask``, (W,) bool, or to every world.
 
         """
-        kp = (
-            self._seen["p_gain"][idx]
-            * self._unseen["p_gain"][idx]
-            * self._unseen["motor_strength"][idx]
-        )
-        kd = (
-            self._seen["d_gain"][idx]
-            * self._unseen["d_gain"][idx]
-            * self._unseen["motor_strength"][idx]
-        )
-        rows = idx.unsqueeze(1)
-        cols = self._act.unsqueeze(0)
-        self._views["actuator_gainprm"][rows, cols, 0] = kp
-        self._views["actuator_biasprm"][rows, cols, 1] = -kp
-        self._views["actuator_biasprm"][rows, cols, 2] = -kd
+        v = self._views
+        kp = self._seen["p_gain"] * self._unseen["p_gain"] * self._unseen["motor_strength"]
+        kd = self._seen["d_gain"] * self._unseen["d_gain"] * self._unseen["motor_strength"]
+        if env_mask is not None:
+            m = env_mask.unsqueeze(1)
+            kp = torch.where(m, kp, v["actuator_gainprm"][:, self._act, 0])
+            kd = torch.where(m, kd, -v["actuator_biasprm"][:, self._act, 2])
+        v["actuator_gainprm"][:, self._act, 0] = kp
+        v["actuator_biasprm"][:, self._act, 1] = -kp
+        v["actuator_biasprm"][:, self._act, 2] = -kd

@@ -272,30 +272,24 @@ class Go2Walk(Go2Base):
     # Reset and step bookkeeping
     # ------------------------------------------------------------------
 
-    def setup(self, env_indices, obs):
-        super().setup(env_indices, obs)
+    def setup(self, env_mask, obs):
+        super().setup(env_mask, obs)
 
-        idx = (
-            env_indices.to(self._device).long()
-            if isinstance(env_indices, torch.Tensor)
-            else torch.as_tensor(env_indices, device=self._device, dtype=torch.long)
-        )
-        if len(idx) == 0:
-            return
+        reset = env_mask.unsqueeze(1)
 
-        self._last_actions[idx] = 0.0
-        self._last_joint_vel[idx] = self._joint_vel()[idx]
-        self._last_contacts[idx] = False
-        self._feet_air_time[idx] = 0.0
-        self._foot_air_time[idx] = 0.0
-        self._foot_last_air_time[idx] = 0.0
-        self._foot_contact_time[idx] = 0.0
-        self._foot_first_contact[idx] = False
-        self._foot_contact[idx] = False
-        self._foot_velocities[idx] = 0.0
-        self._last_foot_positions[idx] = self._foot_pos()[idx]
+        self._last_actions.masked_fill_(reset, 0.0)
+        self._last_joint_vel.copy_(torch.where(reset, self._joint_vel(), self._last_joint_vel))
+        self._last_contacts.masked_fill_(reset, False)
+        self._feet_air_time.masked_fill_(reset, 0.0)
+        self._foot_air_time.masked_fill_(reset, 0.0)
+        self._foot_last_air_time.masked_fill_(reset, 0.0)
+        self._foot_contact_time.masked_fill_(reset, 0.0)
+        self._foot_first_contact.masked_fill_(reset, False)
+        self._foot_contact.masked_fill_(reset, False)
+        self._foot_velocities.masked_fill_(reset.unsqueeze(2), 0.0)
+        self._last_foot_positions.copy_(torch.where(reset.unsqueeze(2), self._foot_pos(), self._last_foot_positions))
 
-        self._command_generator.reset(idx, self._heading()[idx])
+        self._command_generator.reset(env_mask, self._heading())
 
     def _step_finalize(self):
         super()._step_finalize()

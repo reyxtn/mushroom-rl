@@ -264,26 +264,20 @@ class H2Walk(H2Base):
     # Reset and step bookkeeping
     # ------------------------------------------------------------------
 
-    def setup(self, env_indices, obs):
-        super().setup(env_indices, obs)
+    def setup(self, env_mask, obs):
+        super().setup(env_mask, obs)
 
-        idx = (
-            env_indices.to(self._device).long()
-            if isinstance(env_indices, torch.Tensor)
-            else torch.as_tensor(env_indices, device=self._device, dtype=torch.long)
-        )
-        if len(idx) == 0:
-            return
+        reset = env_mask.unsqueeze(1)
 
         contact, force, _ = self._contacts()
-        self._last_actions[idx] = 0.0
-        self._foot_contact[idx] = contact[idx]
-        self._last_foot_contact[idx] = contact[idx]
-        self._foot_force[idx] = force[idx]
-        self._foot_air_time[idx] = 0.0
-        self._self_collisions[idx] = 0.0
+        self._last_actions.masked_fill_(reset, 0.0)
+        self._foot_contact.copy_(torch.where(reset, contact, self._foot_contact))
+        self._last_foot_contact.copy_(torch.where(reset, contact, self._last_foot_contact))
+        self._foot_force.copy_(torch.where(reset, force, self._foot_force))
+        self._foot_air_time.masked_fill_(reset, 0.0)
+        self._self_collisions.masked_fill_(env_mask, 0.0)
 
-        self._command_generator.reset(idx, self._heading()[idx])
+        self._command_generator.reset(env_mask, self._heading())
 
     def _step_init(self, obs, action):
         self._self_collisions.zero_()
@@ -291,10 +285,12 @@ class H2Walk(H2Base):
     def _simulation_post_step(self):
         # The contact state after the physics, before the observation is
         # built: the critic reads it, and so does the reward.
-        self._foot_contact, self._foot_force, self_force = self._contacts()
-        self._foot_air_time = torch.where(
-            self._foot_contact, torch.zeros_like(self._foot_air_time), self._foot_air_time + self._step_dt
-        )
+        contact, force, self_force = self._contacts()
+        self._foot_contact.copy_(contact)
+        self._foot_force.copy_(force)
+        self._foot_air_time.copy_(torch.where(
+            contact, torch.zeros_like(self._foot_air_time), self._foot_air_time + self._step_dt
+        ))
         # Unitree counts the physics steps of the policy step in which the
         # robot hits itself. The contacts are read once per intermediate
         # step here and taken to hold for its physics steps.
@@ -304,6 +300,10 @@ class H2Walk(H2Base):
     def _step_finalize(self):
         super()._step_finalize()
         self._command_generator.step(self._all_envs, self._heading())
+
+    def _capture_key(self):
+        return (super()._capture_key(), self._obs_noise, tuple(self._reward_weights.items()),
+                tuple(self._reward_params.items()), self._command_generator.capture_key())
 
     # ------------------------------------------------------------------
     # Reward
@@ -366,8 +366,8 @@ class H2Walk(H2Base):
         total = total + r["is_terminated"] + r["alive"]
 
         self._reward_info = r
-        self._last_actions = actions.clone()
-        self._last_foot_contact = contact.clone()
+        self._last_actions.copy_(actions)
+        self._last_foot_contact.copy_(contact)
         return total
 
     def _com_offset(self):

@@ -23,23 +23,33 @@ class MuJoCoWarp(VectorizedEnvironment):
 
     With ``use_graph_capture`` on a CUDA device, the whole of ``step_all`` (the hooks, the Warp physics and the torch
     code that builds the observation, the reward and the info) is recorded once as one torch CUDA graph, and every
-    later step is a replay of it. Recording runs the Python code of the step once, so the step of a subclass must:
+    later step is a replay of it. So is the whole of ``reset_all``: the reset of the simulation, ``setup`` with the
+    forward pass it runs, and the observation. Recording runs the Python code once, so the step and the setup of a
+    subclass must:
 
     - read nothing back to the host: no ``.item()``, ``bool(tensor)``, ``nonzero``, indexing with a boolean mask,
       ``torch.where`` with one argument, and no tensor built from Python data (``torch.tensor([...])``);
-    - update in place the tensors it keeps from one step to the next (``x.copy_(y)``, ``x[...] = y``): an attribute
-      the step reassigns stays, in the graph, the tensor it held when the graph was recorded;
-    - return from ``_capture_key`` every Python value it reads that can change after construction: the step is
+    - update in place the tensors they keep from one call to the next (``x.copy_(y)``, ``x[...] = y``): an attribute
+      that is reassigned stays, in the graph, the tensor it held when the graph was recorded;
+    - act on every world, the selected ones through the mask (``torch.where(env_mask, new, old)``);
+    - return from ``_capture_key`` every Python value they read that can change after construction: the graphs are
       recorded again whenever the key changes.
 
-    The reset is not recorded. A subclass whose step does not follow these rules sets ``capture_step = False``: only
-    its physics is then recorded, by Warp alone, as before.
+    A subclass that does not follow these rules sets ``capture_step = False`` or ``capture_reset = False``: only the
+    physics, or the reset of the simulation, is then recorded, by Warp alone.
+
+    The constraint solver stops as soon as every world has converged, through a conditional node Warp inserts in
+    the graph. ``capture_early_exit = False`` leaves it out of the graphs recorded with torch: the solver then runs
+    its full number of iterations at every solve, with the same results, as every world stops its updates once
+    converged. That costs little with a handful of iterations and far too much with MuJoCo's default of 100.
 
     """
 
     capture_step = True
+    capture_reset = True
+    capture_early_exit = True
 
-    # Steps run eagerly, on the stream the graph is recorded on, before the first recording: they initialize what
+    # Calls run eagerly, on the stream the graphs are recorded on, before the first recording: they initialize what
     # torch and Warp create lazily (cuBLAS workspaces, kernel modules), which cannot happen during a recording.
     _capture_warmup_steps = 3
 
@@ -120,13 +130,14 @@ class MuJoCoWarp(VectorizedEnvironment):
 
         self._sim_step_graph = None
 
-        # The step recorded with torch, and what recording it needs, made on the first step.
+        # The step and the reset recorded with torch, and what recording them needs, made on the first call.
         self._cuda = torch.device(device).type == "cuda"
-        self._step_graph = None
+        self._graphs = {}
         self._capture_stream = None
         self._capture_stream_wp = None
-        self._capture_warmup_left = self._capture_warmup_steps
+        self._capture_warmup_left = dict(step=self._capture_warmup_steps, reset=self._capture_warmup_steps)
         self.n_step_captures = 0
+        self.n_reset_captures = 0
 
         self._model_wp = mj_warp.put_model(self._model)
         self._data_wp = mj_warp.make_data(
@@ -217,31 +228,7 @@ class MuJoCoWarp(VectorizedEnvironment):
         if action.shape[0] != self._num_envs or tuple(env_mask.shape) != (self._num_envs,):
             return self._step(env_mask, action)
 
-        key = self._capture_key()
-        graph = self._step_graph
-        if graph is not None and (key != graph.key or action.shape != graph.action.shape
-                                  or action.dtype != graph.action.dtype):
-            self._release_step_graph()
-            self._capture_warmup_left = max(self._capture_warmup_left, 1)
-
-        if self._step_graph is None:
-            self._prepare_capture()
-            if self._capture_warmup_left > 0:
-                self._capture_warmup_left -= 1
-                with torch.no_grad(), self._on_capture_stream():
-                    return self._step(env_mask, action)
-            self._record_step(env_mask, action, key)
-
-        graph = self._step_graph
-        with torch.no_grad():
-            graph.env_mask.copy_(env_mask)
-            graph.action.copy_(action)
-            graph.torch_graph.replay()
-
-            # The outputs of the graph are overwritten by the next replay, and the dataset keeps what it is given.
-            obs, reward, absorbing, info = graph.outputs
-            info = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in info.items()}
-            return obs.clone(), reward.clone(), absorbing.clone(), info
+        return self._replay("step", self._step, env_mask, action)
 
     def _step(self, env_mask, action):
         """
@@ -282,7 +269,7 @@ class MuJoCoWarp(VectorizedEnvironment):
         return self._modify_observation(cur_obs), reward, absorbing & env_mask, info
 
     # ------------------------------------------------------------------
-    # Recording the step as a torch CUDA graph
+    # Recording the step and the reset as torch CUDA graphs
     # ------------------------------------------------------------------
 
     def _capturing_step(self):
@@ -293,18 +280,72 @@ class MuJoCoWarp(VectorizedEnvironment):
         """
         return self._use_graph_capture and self.capture_step and self._cuda
 
+    def _capturing_reset(self):
+        """
+        Returns:
+            Whether the whole reset runs as a torch CUDA graph.
+
+        """
+        return self._use_graph_capture and self.capture_reset and self._cuda
+
+    def _replay(self, name, body, *inputs):
+        """
+        Run the step or the reset as a torch CUDA graph: eagerly while warming up, then recorded once and replayed.
+        The graph is recorded again when the capture key or the shape of an input changes.
+
+        Args:
+            name (str): ``"step"`` or ``"reset"``;
+            body (callable): ``_step`` or ``_reset``;
+            *inputs (torch.Tensor): the arguments of the body, copied into the input buffers of the graph.
+
+        Returns:
+            What the body returns, as tensors of their own.
+
+        """
+        key = self._capture_key()
+        graph = self._graphs.get(name)
+        if graph is not None and (key != graph.key or any(value.shape != buffer.shape or value.dtype != buffer.dtype
+                                                          for value, buffer in zip(inputs, graph.inputs))):
+            self._release_graph(name)
+            self._capture_warmup_left[name] = max(self._capture_warmup_left[name], 1)
+
+        if name not in self._graphs:
+            self._prepare_capture()
+            if self._capture_warmup_left[name] > 0:
+                self._capture_warmup_left[name] -= 1
+                with torch.no_grad(), self._on_capture_stream():
+                    return body(*inputs)
+            self._record(name, body, inputs, key)
+
+        graph = self._graphs[name]
+        with torch.no_grad():
+            for buffer, value in zip(graph.inputs, inputs):
+                buffer.copy_(value)
+            graph.torch_graph.replay()
+
+            # The outputs of the graph are overwritten by the next replay, and the dataset keeps what it is given.
+            return self._cloned(graph.outputs)
+
+    @staticmethod
+    def _cloned(outputs):
+        if isinstance(outputs, torch.Tensor):
+            return outputs.clone()
+        if isinstance(outputs, dict):
+            return {k: MuJoCoWarp._cloned(v) for k, v in outputs.items()}
+        if isinstance(outputs, tuple):
+            return tuple(MuJoCoWarp._cloned(v) for v in outputs)
+        return outputs
+
     def _prepare_capture(self):
         """
-        Create the stream the step is recorded on, shared by torch and Warp, which the default stream of either cannot
-        be. Warp's conditional graph nodes, the early exit of the constraint solver, pause and resume the recording,
-        which a recording started by torch does not survive: the solver runs its full number of iterations instead,
-        every world still stopping its updates once converged.
+        Create the stream the graphs are recorded on, shared by torch and Warp, which the default stream of either
+        cannot be, and set whether the solver keeps its early exit (see ``capture_early_exit``).
 
         """
         if self._capture_stream is None:
             self._capture_stream = torch.cuda.Stream(device=self.info.device)
             self._capture_stream_wp = wp.stream_from_torch(self._capture_stream)
-        self._model_wp.opt.graph_conditional = False
+        self._model_wp.opt.graph_conditional = bool(self.capture_early_exit)
 
     @contextmanager
     def _on_capture_stream(self):
@@ -319,44 +360,56 @@ class MuJoCoWarp(VectorizedEnvironment):
             yield
         current.wait_stream(stream)
 
-    def _record_step(self, env_mask, action, key):
+    def _record(self, name, body, inputs, key):
         """
-        Record ``_step`` as a torch CUDA graph, the Warp kernels of the physics included. Recording executes nothing:
-        the step runs at the replay that follows.
+        Record the step or the reset as a torch CUDA graph, its Warp kernels included. Recording executes nothing:
+        the body runs at the replay that follows.
 
         Args:
-            env_mask (torch.Tensor): the mask of this step, copied into the input buffer of the graph;
-            action (torch.Tensor): the action of this step, copied into the input buffer of the graph;
+            name (str): ``"step"`` or ``"reset"``;
+            body (callable): ``_step`` or ``_reset``;
+            inputs (tuple): the arguments of this call, copied into the input buffers of the graph;
             key: the value of ``_capture_key`` the graph is recorded for.
 
         """
-        graph = SimpleNamespace(key=key, env_mask=env_mask.clone(), action=action.clone(),
+        graph = SimpleNamespace(key=key, inputs=[value.clone() for value in inputs],
                                 torch_graph=torch.cuda.CUDAGraph())
         stream_wp = self._capture_stream_wp
-        with torch.no_grad(), wp.ScopedStream(stream_wp, sync_enter=True):
-            with torch.cuda.graph(graph.torch_graph, stream=self._capture_stream, capture_error_mode="thread_local"):
-                # Tell Warp the stream is being recorded, so it records its kernels and allocations into the graph.
-                wp.capture_begin(stream=stream_wp, external=True, force_module_load=False)
-                try:
-                    graph.outputs = self._step(graph.env_mask, graph.action)
-                finally:
-                    # Keeps the Warp modules the graph launches loaded.
-                    graph.warp_graph = wp.capture_end(stream=stream_wp)
+        try:
+            with torch.no_grad(), wp.ScopedStream(stream_wp, sync_enter=True):
+                # Warp pauses and resumes the recording around the early exit of the solver, in the mode it takes
+                # the recording to have been started with: thread local, unless told otherwise.
+                with torch.cuda.graph(graph.torch_graph, stream=self._capture_stream,
+                                      capture_error_mode="thread_local"):
+                    # Tell Warp the stream is being recorded, so it records its kernels and allocations into the
+                    # graph.
+                    wp.capture_begin(stream=stream_wp, external=True, force_module_load=False)
+                    try:
+                        graph.outputs = body(*graph.inputs)
+                    finally:
+                        # Keeps the Warp modules the graph launches loaded.
+                        graph.warp_graph = wp.capture_end(stream=stream_wp)
+        except Exception as error:
+            hint = "capture_early_exit = False, or " if self.capture_early_exit else ""
+            raise RuntimeError(
+                f"recording the {name} of {type(self).__name__} as a CUDA graph failed. To run without it, set "
+                f"{hint}capture_{name} = False on the class, or use_graph_capture=False."
+            ) from error
 
-        self._step_graph = graph
-        self.n_step_captures += 1
-        print(f"[MuJoCoWarp] {type(self).__name__}: step recorded as a CUDA graph (recording {self.n_step_captures})",
-              flush=True)
+        self._graphs[name] = graph
+        count = getattr(self, f"n_{name}_captures") + 1
+        setattr(self, f"n_{name}_captures", count)
+        print(f"[MuJoCoWarp] {type(self).__name__}: {name} recorded as a CUDA graph (recording {count})", flush=True)
 
-    def _release_step_graph(self):
+    def _release_graph(self, name):
         """
-        Drop the recorded step, so the next step records it again.
+        Drop the recorded step or reset, so the next call records it again.
 
         """
-        if self._step_graph is not None:
+        graph = self._graphs.pop(name, None)
+        if graph is not None:
             torch.cuda.synchronize(self.info.device)
-            self._step_graph.torch_graph.reset()
-            self._step_graph = None
+            graph.torch_graph.reset()
 
     def _step_simulation(self):
         """
@@ -378,12 +431,19 @@ class MuJoCoWarp(VectorizedEnvironment):
                 self._mj_warp.step(self._model_wp, self._data_wp)
 
     def reset_all(self, env_mask, state=None):
-        env_indices = torch.where(env_mask)[0]
+        if state is not None or not self._capturing_reset() or tuple(env_mask.shape) != (self._num_envs,):
+            return self._reset(env_mask, state)
 
-        self._reset_mask_t.zero_()
-        self._reset_mask_t[env_indices] = True
+        return self._replay("reset", self._reset, env_mask)
+
+    def _reset(self, env_mask, state=None):
+        """
+        One reset of the selected worlds: the body of ``reset_all``, and what the CUDA graph records.
+
+        """
+        self._reset_mask_t.copy_(env_mask)
         self._reset_simulation(self._reset_mask_wp)
-        self.setup(env_indices, state)
+        self.setup(env_mask, state)
 
         obs = self._create_observation(self.obs_helper.build_obs())
         obs = self._modify_observation(obs)
@@ -391,23 +451,23 @@ class MuJoCoWarp(VectorizedEnvironment):
         if self._obs is None:
             self._obs = obs.clone()
         else:
-            self._obs[env_mask] = obs[env_mask]
+            self._obs.copy_(torch.where(env_mask.view(-1, *([1] * (obs.dim() - 1))), obs, self._obs))
 
         info = self._create_info_dictionary(obs)
         return obs.clone(), info
 
     def _reset_simulation(self, reset_mask_wp):
         """
-        Reset the simulation data of the selected worlds. This is the reset captured as a CUDA graph when
-        ``use_graph_capture`` is True: the graph is captured on the first call and replayed on every call, reading
-        the mask array passed on the first call, so every later call must pass that same array, with its contents
-        updated.
+        Reset the simulation data of the selected worlds. When ``use_graph_capture`` is True and the whole reset is
+        not recorded with torch, this is the reset captured as a CUDA graph by Warp: the graph is captured on the
+        first call and replayed on every call, reading the mask array passed on the first call, so every later call
+        must pass that same array, with its contents updated.
 
         Args:
             reset_mask_wp (warp.array): boolean array of shape (num_envs,) selecting the worlds to reset.
 
         """
-        if self._use_graph_capture:
+        if self._use_graph_capture and not self._capturing_reset():
             if self._reset_graph is None:
                 with self._wp.ScopedCapture() as cap:
                     self._mj_warp.reset_data(self._model_wp, self._data_wp, reset=reset_mask_wp)
@@ -476,17 +536,19 @@ class MuJoCoWarp(VectorizedEnvironment):
         """
         raise NotImplementedError
 
-    def setup(self, env_indices, obs):
+    def setup(self, env_mask, obs):
         """
-        Execute setup code after a reset, for the given worlds.
+        Execute setup code after a reset, for the selected worlds. With ``use_graph_capture`` this code is recorded
+        as part of the reset, so it follows the rules of the step: it updates every world through the mask, in place,
+        and reads nothing back to the host.
 
         Args:
-            env_indices (torch.Tensor): indices of the worlds being reset;
+            env_mask (torch.Tensor): boolean mask of shape (num_envs,) selecting the worlds being reset;
             obs (torch.Tensor, None): observations of every world, shape (num_envs, obs_dim), or None.
 
         """
         if obs is not None:
-            self.obs_helper.modify_data(obs, env_indices)
+            self.obs_helper.modify_data(obs, torch.where(env_mask)[0])
 
     # ------------------------------------------------------------------
     # Overridable hooks

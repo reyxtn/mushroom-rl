@@ -62,6 +62,10 @@ class H2Base(MuJoCoWarp):
 
     """
 
+    # The step keeps a Python counter and reassigns tensors it reads at the next step: it cannot be recorded
+    # with torch, so use_graph_capture records the physics alone, with Warp, as before.
+    capture_step = False
+
     def __init__(
         self,
         num_envs,

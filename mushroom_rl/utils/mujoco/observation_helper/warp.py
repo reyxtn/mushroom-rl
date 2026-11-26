@@ -40,6 +40,20 @@ class WarpObservationHelper(ObservationHelper):
         self._data_wp = data_wp
         self._precomputed = []
         self._precompute_warp_indices()
+        self._kept_columns_cache = {}
+
+    def _kept_columns(self, key, chunk):
+        """
+        The columns of a chunk that are not omitted, as an index tensor on the chunk's device, built on the first call
+        (a reset) and reused: indexing with a list copies the list from the host at every call, which a step recorded
+        as a CUDA graph cannot do.
+
+        """
+        if key not in self._kept_columns_cache:
+            omit = self.build_omit_idx[key]
+            keep = [i for i in range(chunk.shape[1]) if i not in omit]
+            self._kept_columns_cache[key] = torch.tensor(keep, dtype=torch.long, device=chunk.device)
+        return self._kept_columns_cache[key]
 
     def build_obs(self):
         """
@@ -69,8 +83,7 @@ class WarpObservationHelper(ObservationHelper):
 
             omit = np.array(self.build_omit_idx[key])
             if len(omit) != 0:
-                keep = [i for i in range(chunk.shape[1]) if i not in omit]
-                chunk = chunk[:, keep]
+                chunk = chunk[:, self._kept_columns(key, chunk)]
             obs_chunks.append(chunk)
 
         return torch.cat(obs_chunks, dim=-1)

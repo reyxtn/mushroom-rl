@@ -7,6 +7,10 @@ orientation, to turn the heading target into a yaw rate; here the environment
 hands the current heading (yaw angle of every environment) to ``reset`` and
 ``step`` instead, so the generator has no simulator dependency at all.
 
+As in the Isaac version, every update is a masked one over all the
+environments, with no read back to the host, so the step of an environment can
+be recorded as a CUDA graph; the environments can still be given as indices.
+
 """
 
 import math
@@ -52,8 +56,10 @@ class CommandGenerator:
         Draws the command of the given environments for the episode they start.
 
         Args:
-            env_ids (torch.Tensor): the environments being reset, (k,) long;
-            heading (torch.Tensor): the yaw angle of those environments, (k,).
+            env_ids (torch.Tensor): the environments being reset, (k,) long, or
+                a mask over every environment, (n_envs,) bool;
+            heading (torch.Tensor): the yaw angle of those environments, (k,),
+                or of every environment, (n_envs,).
 
         """
         raise NotImplementedError
@@ -63,11 +69,22 @@ class CommandGenerator:
         Updates the command of the given environments after a control step.
 
         Args:
-            env_ids (torch.Tensor): the environments that took the step, (k,) long;
-            heading (torch.Tensor): the yaw angle of those environments, (k,).
+            env_ids (torch.Tensor): the environments that took the step, (k,)
+                long, or a mask over every environment, (n_envs,) bool;
+            heading (torch.Tensor): the yaw angle of those environments, (k,),
+                or of every environment, (n_envs,).
 
         """
         raise NotImplementedError
+
+    def capture_key(self):
+        """
+        The Python values a step reads that can change after construction, as
+        one hashable value (see ``MuJoCoWarp._capture_key``). Nothing by
+        default.
+
+        """
+        return ()
 
     @property
     def commands(self):
@@ -85,6 +102,30 @@ class CommandGenerator:
 
         """
         raise NotImplementedError
+
+    def _as_mask(self, env_ids):
+        """
+        The environments as a mask over every environment, from a mask or from
+        indices.
+
+        """
+        if env_ids.dtype == torch.bool and tuple(env_ids.shape) == (self._n_envs,):
+            return env_ids
+        mask = torch.zeros(self._n_envs, dtype=torch.bool, device=self._device)
+        return mask.index_fill_(0, env_ids.long(), True)
+
+    def _for_every_env(self, env_ids, values):
+        """
+        Values given for the selected environments, spread over every
+        environment (zero for the others); values given for every environment
+        are returned as they are.
+
+        """
+        if values.shape[0] == self._n_envs:
+            return values
+        full = torch.zeros((self._n_envs,) + tuple(values.shape[1:]), dtype=values.dtype, device=self._device)
+        full[env_ids] = values
+        return full
 
 
 class VelocityCommandGenerator(CommandGenerator):
@@ -161,15 +202,21 @@ class VelocityCommandGenerator(CommandGenerator):
         self._time_to_resample = torch.zeros(n_envs, device=device)
         self._steps = torch.zeros(n_envs, dtype=torch.long, device=device)
 
+        self._update_sampling_parameters()
+
     def reset(self, env_ids, heading):
-        self._steps[env_ids] = 0
-        self._resample(env_ids)
-        self._track_heading(env_ids, heading)
+        mask = self._as_mask(env_ids)
+        heading = self._for_every_env(env_ids, heading)
+        self._steps.masked_fill_(mask, 0)
+        self._resample(mask)
+        self._track_heading(mask, heading)
 
     def step(self, env_ids, heading):
-        self._steps[env_ids] += 1
-        self._resample(self._environments_to_resample(env_ids))
-        self._track_heading(env_ids, heading)
+        mask = self._as_mask(env_ids)
+        heading = self._for_every_env(env_ids, heading)
+        self._steps += mask
+        self._resample(self._as_mask(self._environments_to_resample(mask)))
+        self._track_heading(mask, heading)
 
     def set_commands(self, env_ids, lin_vel_x, lin_vel_y, ang_vel_z):
         """
@@ -182,6 +229,9 @@ class VelocityCommandGenerator(CommandGenerator):
         self._commands[env_ids, 2] = ang_vel_z
         self._is_heading_env[env_ids] = False
         self._is_standing_env[env_ids] = False
+
+    def capture_key(self):
+        return tuple(sorted(self._command_ranges.items()))
 
     @property
     def commands(self):
@@ -209,24 +259,23 @@ class VelocityCommandGenerator(CommandGenerator):
         updated.update(ranges)
         self._check_command_ranges(updated)
         self._command_ranges = updated
+        self._update_sampling_parameters()
 
     # ------------------------------------------------------------------
 
     def _resample(self, env_ids):
-        n = len(env_ids)
-        if n == 0:
-            return
-        dev = self._device
+        mask = self._as_mask(env_ids)
 
-        self._sample(env_ids)
-        self._bias_commands(env_ids)
+        self._sample(mask)
+        self._bias_commands(mask)
 
         # set small commands to zero
-        self._commands[env_ids, :2] *= \
-            (torch.norm(self._commands[env_ids, :2], dim=1) > self._command_dead_zone).unsqueeze(1)
+        small = mask & (torch.norm(self._commands[:, :2], dim=1) <= self._command_dead_zone)
+        self._commands[:, :2].masked_fill_(small.unsqueeze(1), 0.)
 
         if self._command_resampling_time_range is not None:
-            self._time_to_resample[env_ids] = _rand(*self._command_resampling_time_range, (n,), dev)
+            time_to_resample = _rand(*self._command_resampling_time_range, (self._n_envs,), self._device)
+            self._time_to_resample.copy_(torch.where(mask, time_to_resample, self._time_to_resample))
 
     def _track_heading(self, env_ids, heading):
         """
@@ -235,50 +284,50 @@ class VelocityCommandGenerator(CommandGenerator):
         standing still.
 
         """
-        yaw_rate = torch.clip(self._heading_control_stiffness * _wrap_to_pi(self._commands[env_ids, 3] - heading),
+        mask = self._as_mask(env_ids)
+        heading = self._for_every_env(env_ids, heading)
+        yaw_rate = torch.clip(self._heading_control_stiffness * _wrap_to_pi(self._commands[:, 3] - heading),
                               *self._command_ranges["ang_vel_z"])
-        self._commands[env_ids, 2] = torch.where(self._is_heading_env[env_ids], yaw_rate, self._commands[env_ids, 2])
-        self._commands[env_ids[self._is_standing_env[env_ids]], :3] = 0.
+        self._commands[:, 2] = torch.where(mask & self._is_heading_env, yaw_rate, self._commands[:, 2])
+        self._commands[:, :3].masked_fill_((mask & self._is_standing_env).unsqueeze(1), 0.)
 
-    def _sample(self, env_ids):
+    def _sample(self, env_mask):
         raise NotImplementedError
 
-    def _bias_commands(self, env_ids):
+    def _bias_commands(self, env_mask):
         """
         Skews the freshly drawn commands towards standing still, turning on the
         spot, and walking slowly in an arbitrary direction.
 
         """
         dev = self._device
-        n = len(env_ids)
+        n = self._n_envs
+        commands = self._commands
 
         if self._rel_standing_envs > 0.:
-            self._is_standing_env[env_ids] = torch.rand(n, device=dev) <= self._rel_standing_envs
+            is_standing = torch.rand(n, device=dev) <= self._rel_standing_envs
+            self._is_standing_env.copy_(torch.where(env_mask, is_standing, self._is_standing_env))
 
-        moving = env_ids[~self._is_standing_env[env_ids]]
-        n_moving = len(moving)
+        moving = env_mask & ~self._is_standing_env
 
         if self._frac_low_speed_envs > 0.:
-            is_low_speed = torch.rand(n_moving, device=dev) <= self._frac_low_speed_envs
-            low_speed = moving[is_low_speed]
+            low_speed = moving & (torch.rand(n, device=dev) <= self._frac_low_speed_envs)
 
-            direction = torch.randn(len(low_speed), 3, device=dev)
+            direction = torch.randn(n, 3, device=dev)
             direction = direction / direction.norm(dim=1, keepdim=True).clamp_min(1e-6)
-            magnitude = _rand(0., self._low_speed_threshold, (len(low_speed), 1), dev)
-            self._commands[low_speed, :3] = direction * magnitude
+            magnitude = _rand(0., self._low_speed_threshold, (n, 1), dev)
+            commands[:, :3] = torch.where(low_speed.unsqueeze(1), direction * magnitude, commands[:, :3])
 
         self._bias_moving_commands(moving)
 
         if self._frac_rotating_envs > 0.:
-            is_rotating = torch.rand(n_moving, device=dev) <= self._frac_rotating_envs
-            rotating = moving[is_rotating]
+            rotating = moving & (torch.rand(n, device=dev) <= self._frac_rotating_envs)
 
-            is_slow_turn = torch.rand(len(rotating), device=dev) <= 0.5
-            slow_turn = rotating[is_slow_turn]
-            self._commands[slow_turn, 2] = _rand(-self._low_speed_threshold, self._low_speed_threshold,
-                                                 (len(slow_turn),), dev)
+            slow_turn = rotating & (torch.rand(n, device=dev) <= 0.5)
+            yaw_rate = _rand(-self._low_speed_threshold, self._low_speed_threshold, (n,), dev)
+            commands[:, 2] = torch.where(slow_turn, yaw_rate, commands[:, 2])
 
-            self._commands[rotating, :2] = 0.
+            commands[:, :2].masked_fill_(rotating.unsqueeze(1), 0.)
 
     def _bias_moving_commands(self, moving):
         """
@@ -286,14 +335,25 @@ class VelocityCommandGenerator(CommandGenerator):
 
         """
 
-    def _environments_to_resample(self, env_ids):
-        if self._command_resampling_time_range is None:
-            do_resample = torch.rand(len(env_ids), device=self._device) < (1. / 500.)
-            do_resample &= self._steps[env_ids] > 50
-            return env_ids[do_resample]
+    def _update_sampling_parameters(self):
+        """
+        Updates what a subclass derives from the command ranges, once the
+        generator is initialized and whenever the ranges are set. Nothing by
+        default.
 
-        self._time_to_resample[env_ids] -= self._dt
-        return env_ids[self._time_to_resample[env_ids] <= 0.]
+        """
+
+    def _environments_to_resample(self, env_mask):
+        """
+        The mask of the environments whose command is due to be drawn again.
+
+        """
+        if self._command_resampling_time_range is None:
+            do_resample = torch.rand(self._n_envs, device=self._device) < (1. / 500.)
+            return env_mask & do_resample & (self._steps > 50)
+
+        self._time_to_resample -= self._dt * env_mask
+        return env_mask & (self._time_to_resample <= 0.)
 
     def _check_command_ranges(self, ranges):
         unknown = set(ranges) - set(self._max_command_ranges)
@@ -316,18 +376,20 @@ class UniformVelocityCommands(VelocityCommandGenerator):
 
     """
 
-    def _sample(self, env_ids):
+    def _sample(self, env_mask):
         dev = self._device
-        n = len(env_ids)
+        n = self._n_envs
         ranges = self._command_ranges
+        commands = self._commands
 
-        self._commands[env_ids, 0] = _rand(*ranges["lin_vel_x"], (n,), dev)
-        self._commands[env_ids, 1] = _rand(*ranges["lin_vel_y"], (n,), dev)
-        self._commands[env_ids, 3] = _rand(*ranges["heading"], (n,), dev)
+        commands[:, 0] = torch.where(env_mask, _rand(*ranges["lin_vel_x"], (n,), dev), commands[:, 0])
+        commands[:, 1] = torch.where(env_mask, _rand(*ranges["lin_vel_y"], (n,), dev), commands[:, 1])
+        commands[:, 3] = torch.where(env_mask, _rand(*ranges["heading"], (n,), dev), commands[:, 3])
 
         if self._rel_heading_envs < 1.:
-            self._commands[env_ids, 2] = _rand(*ranges["ang_vel_z"], (n,), dev)
-            self._is_heading_env[env_ids] = torch.rand(n, device=dev) <= self._rel_heading_envs
+            commands[:, 2] = torch.where(env_mask, _rand(*ranges["ang_vel_z"], (n,), dev), commands[:, 2])
+            is_heading = torch.rand(n, device=dev) <= self._rel_heading_envs
+            self._is_heading_env.copy_(torch.where(env_mask, is_heading, self._is_heading_env))
 
 
 class EllipticVelocityCommands(VelocityCommandGenerator):
@@ -342,32 +404,41 @@ class EllipticVelocityCommands(VelocityCommandGenerator):
     def __init__(self, frac_max_speed_envs=0., **params):
         super().__init__(**params)
         self._frac_max_speed_envs = frac_max_speed_envs
+        self._center = None
+        self._half_width = None
 
-    def _sample(self, env_ids):
+    def _sample(self, env_mask):
         dev = self._device
-        n = len(env_ids)
-        center, half_width = self._ellipsoid_parameters()
+        n = self._n_envs
+        commands = self._commands
 
         direction = torch.randn(n, 3, device=dev)
         direction = direction / direction.norm(dim=1, keepdim=True).clamp_min(1e-6)
         radius = torch.rand(n, 1, device=dev).pow(1. / 3.)
-        self._commands[env_ids, :3] = center + radius * half_width * direction
+        drawn = self._center + radius * self._half_width * direction
+        commands[:, :3] = torch.where(env_mask.unsqueeze(1), drawn, commands[:, :3])
 
-        self._commands[env_ids, 3] = _rand(*self._command_ranges["heading"], (n,), dev)
+        heading = _rand(*self._command_ranges["heading"], (n,), dev)
+        commands[:, 3] = torch.where(env_mask, heading, commands[:, 3])
         if self._rel_heading_envs < 1.:
-            self._is_heading_env[env_ids] = torch.rand(n, device=dev) <= self._rel_heading_envs
+            is_heading = torch.rand(n, device=dev) <= self._rel_heading_envs
+            self._is_heading_env.copy_(torch.where(env_mask, is_heading, self._is_heading_env))
 
     def _bias_moving_commands(self, moving):
         if self._frac_max_speed_envs > 0.:
-            center, half_width = self._ellipsoid_parameters()
-            is_max_speed = torch.rand(len(moving), device=self._device) <= self._frac_max_speed_envs
-            max_speed = moving[is_max_speed]
+            n = self._n_envs
+            max_speed = moving & (torch.rand(n, device=self._device) <= self._frac_max_speed_envs)
 
-            direction = torch.randn(len(max_speed), 3, device=self._device)
+            direction = torch.randn(n, 3, device=self._device)
             direction = direction / direction.norm(dim=1, keepdim=True).clamp_min(1e-6)
-            self._commands[max_speed, :3] = center + half_width * direction
+            drawn = self._center + self._half_width * direction
+            self._commands[:, :3] = torch.where(max_speed.unsqueeze(1), drawn, self._commands[:, :3])
 
-    def _ellipsoid_parameters(self):
+    def _update_sampling_parameters(self):
+        # Built here, outside the step, as building them from the ranges copies them from the host.
+        if self._device is None:
+            return
         bounds = torch.tensor([self._command_ranges[name] for name in ("lin_vel_x", "lin_vel_y", "ang_vel_z")],
                               device=self._device)
-        return bounds.mean(dim=1), (bounds[:, 1] - bounds[:, 0]) / 2.
+        self._center = bounds.mean(dim=1)
+        self._half_width = (bounds[:, 1] - bounds[:, 0]) / 2.

@@ -222,6 +222,10 @@ class Go2Base(MuJoCoWarp):
         self._episode_length = torch.zeros(self._num_envs, dtype=torch.long, device=dev)
         self._all_envs = torch.arange(self._num_envs, device=dev)
 
+        # Built here: building them in the step would copy them from the host.
+        self._gravity_dir = torch.tensor([0.0, 0.0, -1.0], device=dev)
+        self._forward_dir = torch.tensor([1.0, 0.0, 0.0], device=dev)
+
         # Contiguous slices of the observation, for use by subclasses.
         first_pos = self.obs_helper.obs_idx_map[f"{LEG_JOINTS[0]}_pos"][0]
         last_pos = self.obs_helper.obs_idx_map[f"{LEG_JOINTS[-1]}_pos"][-1]
@@ -315,10 +319,10 @@ class Go2Base(MuJoCoWarp):
             params=self._randomization_params,
         )
 
-        # Action history for the latency, one slot per intermediate step.
+        # Action history for the latency, one slot per intermediate step:
+        # slot 0 holds the newest target, slot d the one d steps old.
         L = self._max_delay_steps_limit + 1
         self._action_history = self._default_ctrl.expand(L, self._num_envs, m.nu).clone()
-        self._history_head = 0
 
         if self._domain_randomization:
             self._randomizer.resample_startup(self._all_envs)
@@ -448,14 +452,12 @@ class Go2Base(MuJoCoWarp):
         see, the one computed ``delay`` intermediate steps ago.
 
         """
-        L = self._action_history.shape[0]
-        self._history_head = (self._history_head + 1) % L
-        self._action_history[self._history_head] = action
+        self._action_history.copy_(torch.roll(self._action_history, 1, dims=0))
+        self._action_history[0] = action
         if not self._domain_randomization:
             return action
         delay = self._randomizer.sample_latency()
-        slot = (self._history_head - delay) % L
-        return self._action_history[slot, self._all_envs]
+        return self._action_history[delay, self._all_envs]
 
     def _set_ctrl(self, ctrl_action, env_mask):
         """
@@ -491,13 +493,13 @@ class Go2Base(MuJoCoWarp):
     def _projected_gravity(self):
         """Gravity direction expressed in the base frame. (num_envs, 3)"""
         quat = self._read_data("base_rot")
-        g = torch.tensor([0.0, 0.0, -1.0], device=self._device).expand(quat.shape[0], 3)
+        g = self._gravity_dir.expand(quat.shape[0], 3)
         return self._quat_rotate_inverse(quat, g)
 
     def _heading(self):
         """Yaw angle of the base forward axis, in radians. (num_envs,)"""
         quat = self._read_data("base_rot")
-        fwd = torch.tensor([1.0, 0.0, 0.0], device=self._device).expand(quat.shape[0], 3)
+        fwd = self._forward_dir.expand(quat.shape[0], 3)
         fwd = self._quat_rotate(quat, fwd)
         return torch.atan2(fwd[:, 1], fwd[:, 0])
 
@@ -554,7 +556,7 @@ class Go2Base(MuJoCoWarp):
         flat = torch.where(valid, world.clamp(0, W - 1) * ngeom + other.clamp(0, ngeom - 1),
                            torch.full_like(other, dump))
         touch = torch.zeros(dump + 1, dtype=torch.bool, device=geom.device)
-        touch[flat] = True
+        touch.index_fill_(0, flat, True)
         return touch[:dump].view(W, ngeom)
 
     def _foot_contacts(self, touch=None):
@@ -636,18 +638,20 @@ class Go2Base(MuJoCoWarp):
     def _step_finalize(self):
         self._episode_length += 1
         if self._domain_randomization:
-            push_idx, vel = self._randomizer.sample_disturbance(self._episode_length, self.dt)
-            self._push_robots(push_idx, vel)
+            push, vel = self._randomizer.sample_disturbance_mask(self._episode_length, self.dt)
+            self._push_robots(push, vel)
 
-    def _push_robots(self, env_indices, velocities):
+    def _push_robots(self, push, velocities):
         """
-        Add the push to the base planar velocity of the given worlds (Isaac
-        adds it; it does not overwrite).
+        Add the push to the base planar velocity of the worlds selected by
+        ``push``, (W,) bool, with ``velocities``, (W, 2) (Isaac adds it; it
+        does not overwrite).
         """
-        if len(env_indices) == 0:
-            return
         qvel = wp.to_torch(self._data_wp.qvel)
-        qvel[env_indices, 0:2] += velocities
+        qvel[:, 0:2] += velocities * push.unsqueeze(1)
+
+    def _capture_key(self):
+        return (super()._capture_key(), self._domain_randomization, self._randomizer.capture_key())
 
     def get_states(self):
         qpos = wp.to_torch(self._data_wp.qpos)

@@ -95,6 +95,12 @@ class Go2Walk(Go2Base):
 
         self._command_generator.initialize(num_envs, self.dt, self._device)
 
+        # The tracking tolerances on the device, written in place by the
+        # setter: the curriculum changes them after every fit, and a step
+        # recorded as a CUDA graph reads them at every replay.
+        self._tracking_std_values = {k: torch.tensor(float(v), device=self._device)
+                                     for k, v in self._tracking_stds.items()}
+
         # Every key the info dictionary will ever hold, so it is the same at
         # every step: the base terms, termination, the active optional terms.
         zero = lambda: torch.zeros(num_envs, device=self._device)  # noqa: E731
@@ -238,6 +244,8 @@ class Go2Walk(Go2Base):
         if unknown:
             raise ValueError(f"unknown tracking tolerances: {sorted(unknown)}")
         self._tracking_stds.update(stds)
+        for k, v in stds.items():
+            self._tracking_std_values[k].fill_(float(v))
 
     @property
     def reward_weights(self):
@@ -293,6 +301,10 @@ class Go2Walk(Go2Base):
         super()._step_finalize()
         self._command_generator.step(self._all_envs, self._heading())
 
+    def _capture_key(self):
+        return (super()._capture_key(), self._obs_noise, tuple(self._reward_weights.items()),
+                tuple(self._reward_params.items()), self._command_generator.capture_key())
+
     # ------------------------------------------------------------------
     # Reward (QuadrupedIsaac.reward)
     # ------------------------------------------------------------------
@@ -339,22 +351,22 @@ class Go2Walk(Go2Base):
         total = torch.nan_to_num(total, nan=0.0, posinf=0.0, neginf=0.0)
 
         self._reward_info = r
-        self._last_actions = actions.clone()
-        self._last_joint_vel = joint_vel.clone()
+        self._last_actions.copy_(actions)
+        self._last_joint_vel.copy_(joint_vel)
         return total
 
     def _reward_tracking_lin_vel(self, lin_vel_xy):
         commands = self._command_generator.commands
+        stds = self._tracking_std_values
         err = torch.sum(torch.square(commands[:, :2] - lin_vel_xy), dim=1)
-        std = (self._tracking_stds["lin_vel_slope"] * torch.norm(commands[:, :2], dim=1)) \
-            .clamp(min=self._tracking_stds["lin_vel"])
+        std = torch.maximum(stds["lin_vel_slope"] * torch.norm(commands[:, :2], dim=1), stds["lin_vel"])
         return torch.exp(-err / std ** 2)
 
     def _reward_tracking_ang_vel(self, ang_vel_z):
         commands = self._command_generator.commands
+        stds = self._tracking_std_values
         err = torch.square(commands[:, 2] - ang_vel_z)
-        std = (self._tracking_stds["ang_vel_slope"] * torch.abs(commands[:, 2])) \
-            .clamp(min=self._tracking_stds["ang_vel"])
+        std = torch.maximum(stds["ang_vel_slope"] * torch.abs(commands[:, 2]), stds["ang_vel"])
         return torch.exp(-err / std ** 2)
 
     def _reward_joint_pos_limits(self, joint_pos):
@@ -366,7 +378,7 @@ class Go2Walk(Go2Base):
         # Reward long steps, paid on the first contact after a swing.
         contact = self._contacts_now
         contact_filt = contact | self._last_contacts
-        self._last_contacts = contact
+        self._last_contacts.copy_(contact)
         first_contact = (self._feet_air_time > 0.0) & contact_filt
         self._feet_air_time += self.dt
         rew = torch.sum((self._feet_air_time - 0.5) * first_contact, dim=1)
@@ -461,17 +473,19 @@ class Go2Walk(Go2Base):
     def _update_foot_state(self):
         """Per-foot contact, air time, contact time, position and velocity."""
         contact = self._contacts_now
-        self._foot_first_contact = contact & (self._foot_air_time > 0.)
-        self._foot_last_air_time = torch.where(self._foot_first_contact, self._foot_air_time, self._foot_last_air_time)
-        self._foot_air_time = torch.where(contact, torch.zeros_like(self._foot_air_time), self._foot_air_time + self.dt)
-        self._foot_contact_time = torch.where(contact, self._foot_contact_time + self.dt,
-                                              torch.zeros_like(self._foot_contact_time))
-        self._foot_contact = contact
+        self._foot_first_contact.copy_(contact & (self._foot_air_time > 0.))
+        self._foot_last_air_time.copy_(
+            torch.where(self._foot_first_contact, self._foot_air_time, self._foot_last_air_time))
+        self._foot_air_time.copy_(
+            torch.where(contact, torch.zeros_like(self._foot_air_time), self._foot_air_time + self.dt))
+        self._foot_contact_time.copy_(torch.where(contact, self._foot_contact_time + self.dt,
+                                                  torch.zeros_like(self._foot_contact_time)))
+        self._foot_contact.copy_(contact)
 
         pos = self._foot_pos()
-        self._foot_velocities = (pos - self._last_foot_positions) / self.dt
-        self._last_foot_positions = pos.clone()
-        self._foot_positions = pos
+        self._foot_velocities.copy_((pos - self._last_foot_positions) / self.dt)
+        self._last_foot_positions.copy_(pos)
+        self._foot_positions.copy_(pos)
 
     def _foot_clearance_value(self, target, std):
         """How close every airborne foot is to the target height, summed over the feet."""

@@ -403,15 +403,38 @@ class Randomizer:
         else:
             self._time_to_push -= dt
             do_push = self._time_to_push <= 0.0
-            self._time_to_push = torch.where(
+            self._time_to_push.copy_(torch.where(
                 do_push,
                 uniform(p["push_interval_range"], (W,), self._device),
                 self._time_to_push,
-            )
+            ))
         do_push &= episode_length > p["push_min_episode_length"]
         idx = torch.nonzero(do_push, as_tuple=True)[0]
         vmax = p["push_max_velocity"]
         return idx, uniform((-vmax, vmax), (len(idx), 2), self._device)
+
+    def sample_disturbance_mask(self, episode_length, dt):
+        """
+        Same draw as ``sample_disturbance``, with no read back to the host:
+        returns which worlds to push this step, (W,) bool, and a planar
+        velocity for every world, (W, 2), applied to the selected ones only.
+
+        """
+        p = self._params
+        W = self._n_envs
+        if p["push_interval_range"] is None:
+            do_push = bernoulli(p["push_probability"], W, self._device)
+        else:
+            self._time_to_push -= dt
+            do_push = self._time_to_push <= 0.0
+            self._time_to_push.copy_(torch.where(
+                do_push,
+                uniform(p["push_interval_range"], (W,), self._device),
+                self._time_to_push,
+            ))
+        do_push &= episode_length > p["push_min_episode_length"]
+        vmax = p["push_max_velocity"]
+        return do_push, uniform((-vmax, vmax), (W, 2), self._device)
 
     def sample_latency(self):
         """
@@ -423,12 +446,20 @@ class Randomizer:
             redrawn = torch.randint(
                 0, self.max_delay_steps + 1, (self._n_envs,), device=self._device
             )
-            self._n_delay_steps = torch.where(self._mixed, redrawn, self._n_delay_steps)
+            self._n_delay_steps.copy_(torch.where(self._mixed, redrawn, self._n_delay_steps))
         return self._n_delay_steps
 
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    def capture_key(self):
+        """
+        The randomization parameters, which a step reads as Python values, as
+        one hashable value (see ``MuJoCoWarp._capture_key``).
+
+        """
+        return tuple(sorted(self._params.as_dict().items()))
 
     def _randomize_push_phase(self):
         """Interval mode: start every world's push timer at a random phase, so

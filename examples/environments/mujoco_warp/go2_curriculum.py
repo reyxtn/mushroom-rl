@@ -162,8 +162,14 @@ def build_agent(mdp, args, batch_size, privileged):
         input_shape=network_input_shape,
         output_shape=(),
     )
+    actor_optimizer = {"class": optim.Adam, "params": {"lr": args.actor_lr, **adam}}
+    if args.clip_grad_norm:
+        actor_optimizer["clipping"] = {
+            "method": torch.nn.utils.clip_grad_norm_,
+            "params": {"max_norm": args.clip_grad_norm},
+        }
     alg_params = dict(
-        actor_optimizer={"class": optim.Adam, "params": {"lr": args.actor_lr, **adam}},
+        actor_optimizer=actor_optimizer,
         n_epochs_policy=args.n_epochs_policy,
         batch_size=batch_size,
         eps_ppo=args.eps_ppo,
@@ -174,7 +180,7 @@ def build_agent(mdp, args, batch_size, privileged):
     )
     if args.alg == "rudin":
         alg = RudinPPO
-        alg_params.update(clip_grad_norm=args.clip_grad_norm, schedule="adaptive", desired_kl=args.desired_kl)
+        alg_params.update(schedule="adaptive", desired_kl=args.desired_kl)
     else:
         alg = PPO
     agent = alg(mdp.info, policy, critic_params=critic_params, **alg_params)

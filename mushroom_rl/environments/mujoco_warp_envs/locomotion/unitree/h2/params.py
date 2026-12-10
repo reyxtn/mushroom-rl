@@ -129,8 +129,8 @@ DEFAULT_REWARD_WEIGHTS = dict(
     body_ang_vel=-0.05,
     angular_momentum=-0.025,
     is_terminated=-200.0,
-    # Not in Unitree's H2 task: a constant reward for every step the robot is up. Their G1 task uses 0.15.
-    alive=0.0,
+    # Constant reward for every step the robot is up (matches Unitree's Isaac Lab G1 task).
+    alive=0.15,
     joint_acc_l2=-2.5e-7,
     joint_pos_limits=-10.0,
     action_rate_l2=-0.05,

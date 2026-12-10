@@ -135,7 +135,10 @@ ROBOTS = {
         wandb_project="mushroom_rl_h2",
         curriculum=dict(
             command_steps=(0.5,),
-            command_ranges=[((-0.5, 1.0), (-0.5, 0.5)), ((-1.0, 2.0), (-1.0, 1.0))],
+            command_ranges=[
+                dict(lin_vel_x=(-0.5, 1.0), lin_vel_y=(-0.5, 0.5)),
+                dict(lin_vel_x=(-0.5, 1.0), lin_vel_y=(-0.5, 0.5)),
+            ],
             delays=[0.0, 0.0],
         ),
         fractional_curriculum=True,
@@ -153,7 +156,10 @@ ROBOTS = {
         wandb_project="mushroom_rl_g1",
         curriculum=dict(
             command_steps=(0.5,),
-            command_ranges=[((-0.5, 1.0), (-0.5, 0.5)), ((-0.5, 1.0), (-0.5, 0.5))],
+            command_ranges=[
+                dict(lin_vel_x=(-0.5, 1.0), lin_vel_y=(-0.5, 0.5)),
+                dict(lin_vel_x=(-0.5, 1.0), lin_vel_y=(-0.5, 0.5)),
+            ],
             delays=[0.0, 0.0],
         ),
         fractional_curriculum=True,

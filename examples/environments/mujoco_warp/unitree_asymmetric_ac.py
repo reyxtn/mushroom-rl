@@ -111,16 +111,16 @@ ROBOTS = {
         privileged=("base_lin_vel", "base_pos", "actual_delay", "joint_calib_offset"),
         wandb_project="mushroom_rl_go2",
         curriculum=dict(
-            command_steps=[24000, 48000],
+            command_steps=(1.0 / 3.0, 2.0 / 3.0),
             command_ranges=[(-1.0, 1.0), (-2.0, 2.0), (-2.5, 2.5)],
             delays=[0.010, 0.015, 0.020],
-            tracking_steps=(8000, 20000),
+            tracking_steps=(1.0 / 9.0, 5.0 / 18.0),
             tracking_stds=(
                 dict(lin_vel=0.5, lin_vel_slope=0.0, ang_vel=0.5, ang_vel_slope=0.0),
                 dict(lin_vel=0.05, lin_vel_slope=0.2, ang_vel=0.1, ang_vel_slope=0.5),
             ),
         ),
-        fractional_curriculum=False,
+        fractional_curriculum=True,
     ),
     "h2": dict(
         env_cls=H2Walk,
@@ -302,10 +302,13 @@ def make_curriculum(mdp, preset, total_steps, enabled):
     if preset["fractional_curriculum"]:
         kwargs = dict(
             cfg,
-            command_steps=[int(f * total_steps) for f in cfg["command_steps"]],
-            tracking_steps=(0, 1),
-            tracking_stds=None,
+            command_steps=[int(round(f * total_steps)) for f in cfg["command_steps"]],
         )
+        if "tracking_steps" in cfg:
+            kwargs["tracking_steps"] = tuple(int(round(f * total_steps)) for f in cfg["tracking_steps"])
+        else:
+            kwargs["tracking_steps"] = (0, 1)
+            kwargs["tracking_stds"] = None
     else:
         kwargs = dict(cfg)
     return Curriculum(mdp, enabled=enabled, **kwargs)

@@ -273,8 +273,13 @@ def train(args, seed_dir, dr_params, privileged):
         command_generator=UniformVelocityCommands(**GO2_COMMAND_GENERATOR),
         **env_kwargs,
     )
-    curriculum = Curriculum(mdp, enabled=not args.no_curriculum, **CURRICULUM)
     total_steps = n_fits * args.fragment_length
+    scaled_curriculum = dict(
+        CURRICULUM,
+        command_steps=[int(round(f * total_steps)) for f in (1.0 / 3.0, 2.0 / 3.0)],
+        tracking_steps=(int(round(total_steps / 9.0)), int(round(5.0 * total_steps / 18.0))),
+    )
+    curriculum = Curriculum(mdp, enabled=not args.no_curriculum, **scaled_curriculum)
     if not args.no_curriculum and total_steps < curriculum.complete_at:
         print(f"[curriculum] WARNING: {total_steps} steps per env in this run, the schedule completes at "
               f"{curriculum.complete_at}: no best checkpoint will be saved")

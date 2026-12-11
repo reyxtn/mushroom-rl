@@ -3,9 +3,9 @@ import pytest
 import torch
 
 from helper.cases import needs_cuda
-from helper.dummies import ZeroPolicy
+from helper.dummies import DummyAgent, ZeroPolicy
 
-from mushroom_rl.core import Agent, Core, Dataset, MDPInfo, VectorizedEnvironment
+from mushroom_rl.core import Core, Dataset, MDPInfo, VectorizedEnvironment
 from mushroom_rl.core.spaces import Box
 from mushroom_rl.core.dataset_info import DatasetInfo
 from mushroom_rl.core.extra_info import ExtraInfo
@@ -41,7 +41,7 @@ def test_dataset():
     assert np.allclose(J, J_test)
 
     L = dataset.episodes_length
-    L_test = np.array([7, 7, 5, 36, 18, 11, 22, 10, 19, 55])
+    L_test = np.array([15, 42, 49, 5, 6, 77, 51, 13, 65, 94])
     assert np.array_equal(L, L_test)
 
     dataset_ep = dataset.select_first_episodes(3)
@@ -53,11 +53,11 @@ def test_dataset():
 
     samples = dataset.select_random_samples(2)
     s, a, r, ss, ab, last = samples.parse()
-    s_test = np.array([[1.], [2.]])
-    a_test = np.array([[0.], [3.]])
-    r_test = np.zeros(2)
-    ss_test = np.array([[1], [2]])
-    ab_test = np.zeros(2)
+    s_test = np.array([[5.], [2.]])
+    a_test = np.array([[1.], [1.]])
+    r_test = np.array([10., 0.])
+    ss_test = np.array([[8], [5]])
+    ab_test = np.array([1., 0.])
     last_test = np.ones(2)
     assert np.array_equal(s, s_test)
     assert np.array_equal(a, a_test)
@@ -72,10 +72,10 @@ def test_dataset():
 
     index = np.sum(L_test[:3]) + L_test[3]//2
     metrics = dataset[:index].compute_metrics(mdp.info.gamma)
-    assert metrics['min_J'] == 5.3144100000000005
-    assert metrics['max_J'] == 6.561
-    assert metrics['mean_J'] == 5.72994
-    assert metrics['median_J'] == 5.3144100000000005
+    assert metrics['min_J'] == 0.0636268544113595
+    assert metrics['max_J'] == 2.287679245496101
+    assert metrics['mean_J'] == 0.8281113487934574
+    assert metrics['median_J'] == 0.13302794647291147
     assert metrics['n_episodes'] == 3
 
 
@@ -323,6 +323,15 @@ def test_policy_backend_split():
     ps_np, pns_np = dataset.parse_policy_state(to='numpy')
     assert isinstance(ps_np, np.ndarray)
     assert np.array_equal(ps_np, policy_states)
+
+    batch = dataset.parse(get_policy_state=True)
+    assert isinstance(batch.policy_state, np.ndarray)
+    assert np.array_equal(batch.policy_state, policy_states)
+    assert np.array_equal(batch.next_policy_state, policy_next_states)
+    assert dataset.parse().policy_state is None
+    with pytest.raises(AssertionError):
+        Dataset.from_array(states, actions, rewards, next_states, absorbings, lasts, gamma=0.9).parse(
+            get_policy_state=True)
 
     assert dataset.capacity == n
 
@@ -584,8 +593,8 @@ def test_list_layout():
     assert converted._layout.array().dtype == torch.int8
     assert torch.equal(glued.state[:, 0], torch.tensor([0., 1., 2., 3.]))
 
-    env = CountingVecEnv()
-    agent = StatelessFitCollectingAgent(env.info)
+    env = StaggeredCountingVecEnv()
+    agent = DummyAgent(env.info, ZeroPolicy())
     Core(agent, env).learn(n_steps=27, n_steps_per_fit=9, quiet=True)
 
     joined = agent.fits[1].to_backend('list') + agent.fits[2].to_backend('list')
@@ -642,19 +651,10 @@ class StateTrackingPolicy(StatefulPolicy):
         return state[:, :1], state[:, :1].copy()
 
 
-class FitCollectingAgent(Agent):
-    def __init__(self, mdp_info):
-        super().__init__(mdp_info, StateTrackingPolicy(), backend='numpy')
-        self.fits = list()
-
-    def fit(self, dataset):
-        self.fits.append(dataset)
-
-
 @needs_cuda()
 def test_policy_states_cross_device():
     env = CudaCountingVecEnv()
-    agent = FitCollectingAgent(env.info)
+    agent = DummyAgent(env.info, StateTrackingPolicy())
     Core(agent, env).learn(n_steps=30, n_steps_per_fit=7, quiet=True)
 
     view = agent.fits[1][torch.tensor([3, 0], device='cuda')]
@@ -693,7 +693,7 @@ def test_integer_index():
         dataset[-4]
 
 
-class CountingVecEnv(VectorizedEnvironment):
+class StaggeredCountingVecEnv(VectorizedEnvironment):
     def __init__(self):
         super().__init__(MDPInfo(Box(-1000, 1000, shape=(1,)), Box(-1000, 1000, shape=(1,)), 0.9, 100), 3)
         self._s = np.zeros((3, 1))
@@ -708,12 +708,3 @@ class CountingVecEnv(VectorizedEnvironment):
         self._s[env_mask] += 1
         self._t[env_mask] += 1
         return self._s.copy(), np.ones(3), (self._t >= 3 + np.arange(3)) & env_mask, [{}] * 3
-
-
-class StatelessFitCollectingAgent(Agent):
-    def __init__(self, mdp_info):
-        super().__init__(mdp_info, ZeroPolicy(), backend='numpy')
-        self.fits = list()
-
-    def fit(self, dataset):
-        self.fits.append(dataset)

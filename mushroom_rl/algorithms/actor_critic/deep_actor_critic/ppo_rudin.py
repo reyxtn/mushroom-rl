@@ -85,10 +85,11 @@ class RudinPPO(PPO):
 
     def _adapt_learning_rate(self, kl):
         if self._schedule == 'adaptive' and self._desired_kl:
-            if kl > 2.0 * self._desired_kl:
+            kl_val = kl.item()
+            if kl_val > 2.0 * self._desired_kl:
                 self._actor_learning_rate = max(1e-5, self._actor_learning_rate / 1.5)
                 self._critic_learning_rate = max(1e-5, self._critic_learning_rate / 1.5)
-            elif 0.0 < kl < 0.5 * self._desired_kl:
+            elif 0.0 < kl_val < 0.5 * self._desired_kl:
                 self._actor_learning_rate = min(1e-2, self._actor_learning_rate * 1.5)
                 self._critic_learning_rate = min(1e-2, self._critic_learning_rate * 1.5)
 

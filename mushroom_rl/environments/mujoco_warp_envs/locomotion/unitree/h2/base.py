@@ -85,6 +85,7 @@ class H2Base(MuJoCoWarp):
         use_graph_capture=False,
         nconmax=None,
         njmax=300,
+        warn_overflow=None,
         scene="scene.xml",
         **viewer_params,
     ):
@@ -166,8 +167,11 @@ class H2Base(MuJoCoWarp):
         self._model_wp = self._mj_warp.put_model(
             self._model, batch_sizes={f: num_envs for f in BATCHED_MODEL_FIELDS}
         )
-        self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.LS_ITERATIONS
-        self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.ITERATIONS
+        if warn_overflow is None:
+            self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.LS_ITERATIONS
+            self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.ITERATIONS
+        else:
+            self._model_wp.opt.warn_overflow = int(warn_overflow)
         # mjlab's parallel line search, on the mujoco_warp versions that have the option.
         if hasattr(self._model_wp.opt, "ls_parallel"):
             self._model_wp.opt.ls_parallel = True
@@ -663,7 +667,9 @@ class H2Base(MuJoCoWarp):
         self._actions.masked_fill_(reset, 0.0)
         self._episode_length.masked_fill_(env_mask, 0)
 
-        self._mj_warp.forward(self._model_wp, self._data_wp)
+        self._mj_warp.kinematics(self._model_wp, self._data_wp)
+        self._mj_warp.com_pos(self._model_wp, self._data_wp)
+        self._mj_warp.com_vel(self._model_wp, self._data_wp)
 
     def _step_finalize(self):
         if self._domain_randomization:

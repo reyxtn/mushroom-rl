@@ -66,6 +66,7 @@ class Go2Base(MuJoCoWarp):
         use_graph_capture=False,
         nconmax=None,
         njmax=256,
+        warn_overflow=None,
         scene="scene_mjx.xml",
         **viewer_params,
     ):
@@ -146,8 +147,11 @@ class Go2Base(MuJoCoWarp):
         self._model_wp = self._mj_warp.put_model(
             self._model, batch_sizes={f: num_envs for f in BATCHED_MODEL_FIELDS}
         )
-        self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.LS_ITERATIONS
-        self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.ITERATIONS
+        if warn_overflow is None:
+            self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.LS_ITERATIONS
+            self._model_wp.opt.warn_overflow &= ~self._mj_warp.OverflowType.ITERATIONS
+        else:
+            self._model_wp.opt.warn_overflow = int(warn_overflow)
 
         self._build_randomizer(self._model, self._act_jids)
 
@@ -630,7 +634,9 @@ class Go2Base(MuJoCoWarp):
         self._actions.masked_fill_(reset, 0.0)
         self._episode_length.masked_fill_(env_mask, 0)
 
-        self._mj_warp.forward(self._model_wp, self._data_wp)
+        self._mj_warp.kinematics(self._model_wp, self._data_wp)
+        self._mj_warp.com_pos(self._model_wp, self._data_wp)
+        self._mj_warp.com_vel(self._model_wp, self._data_wp)
 
     def _step_finalize(self):
         self._episode_length += 1

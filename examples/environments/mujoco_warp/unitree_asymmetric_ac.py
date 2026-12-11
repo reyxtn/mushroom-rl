@@ -333,6 +333,8 @@ def make_env(args, preset, dr_params, privileged):
     else:
         common["randomization_params"] = params
 
+    if args.no_overflow_warnings:
+        common.setdefault("warn_overflow", 0)
     common.update(env_kwargs)
     return preset["env_cls"](**common), dr_on, params, env_kwargs
 
@@ -552,6 +554,7 @@ def parse_args():
     g.add_argument("--device", default="cuda:0", help="cuda:0, or cpu for a slow smoke test without a GPU")
     g.add_argument("--tf32", action="store_true", help="enable TF32 matmuls on tensor cores")
     g.add_argument("--no-graph-capture", action="store_false", dest="graph_capture")
+    g.add_argument("--no-overflow-warnings", action="store_true", help="suppress MuJoCo Warp overflow warnings")
     g.add_argument("--no-wandb", action="store_false", dest="wandb")
     g.add_argument("--wandb-project", default=None, help="default: mushroom_rl_<robot>")
     return p.parse_args()
